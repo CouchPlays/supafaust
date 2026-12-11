@@ -1010,6 +1010,22 @@ static uint32 PPU_Update(uint32 timestamp)
     {
      PPU_MTRENDER::MTIF_RenderLine(scanline);
     }
+#ifdef MDFN_SNES_FAUST_ST_SKIPLINE_MOSAIC
+    else if(scanline > 0 && scanline < 240 && !(INIDisp & 0x80))
+    {
+     // Skipped frame (run-ahead, rollback re-simulation): the single-threaded renderer's
+     // RenderLine() advances the saved MosaicYOffset, so advance it here too, or a skipped
+     // frame leaves the machine in another state than a drawn one.
+     if(scanline == 1)
+      MosaicYOffset = 0;
+     else
+     {
+      MosaicYOffset++;
+      if(MosaicYOffset > (Mosaic >> 4))
+       MosaicYOffset = 0;
+     }
+    }
+#endif
    }
 
    LineCounter += 534 - RenderLineDelay;
