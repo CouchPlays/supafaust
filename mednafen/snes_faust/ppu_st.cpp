@@ -322,6 +322,7 @@ namespace PPU_MTRENDER
 }
 
 #undef MDFN_SNES_FAUST_SKETCHYPPUOPT	// undef so FetchSpriteData() will be called
+#define MDFN_SNES_FAUST_ST_SKIPLINE_MOSAIC 1	// skipped lines keep MosaicYOffset (ppu_common.inc)
 #include "ppu_common.inc"
 
 void PPU_Reset(bool powering_up)
