@@ -1,3 +1,6 @@
+/* Changed by Couch Plays (https://github.com/couchplays/supafaust, branch couchplays) on 2026-12-11:
+ * with MDFN_SNES_FAUST_ST_SKIPLINE_MOSAIC (set by ppu_st.cpp), a skipped line advances MosaicYOffset as a drawn one does.
+ * Our changes are distributed under the GNU GPL version 2 or (at your option) any later version, like the rest of this project (COPYING). */
 static uint32 PPU_UpdateLineIRQ(uint32 timestamp) MDFN_HOT;
 static uint32 PPU_Update(uint32 timestamp) MDFN_HOT;
 
