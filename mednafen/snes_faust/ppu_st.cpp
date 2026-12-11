@@ -1,3 +1,6 @@
+/* Changed by Couch Plays (https://github.com/couchplays/supafaust, branch couchplays) on 2026-12-11:
+ * defines MDFN_SNES_FAUST_ST_SKIPLINE_MOSAIC before including ppu_common.inc (skipped frames keep the mosaic line counter).
+ * Our changes are distributed under the GNU GPL version 2 or (at your option) any later version, like the rest of this project (COPYING). */
 /******************************************************************************/
 /* Mednafen Fast SNES Emulation Module                                        */
 /******************************************************************************/

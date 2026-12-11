@@ -1,3 +1,6 @@
+/* Changed by Couch Plays (https://github.com/couchplays/supafaust, branch couchplays) on 2026-12-11:
+ * the PPU renderer follows the supafaust_renderer option (no longer forced to the multithreaded one), and frames run with video off (RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE) skip drawing (espec.skip).
+ * Our changes are distributed under the GNU GPL version 2 or (at your option) any later version, like the rest of this project (COPYING). */
 #include <mednafen/mednafen.h>
 #include <mednafen/string/string.h>
 #include <mednafen/MemoryStream.h>

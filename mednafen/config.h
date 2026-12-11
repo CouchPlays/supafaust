@@ -1,3 +1,6 @@
+/* Changed by Couch Plays (https://github.com/couchplays/supafaust, branch couchplays) on 2026-12-11:
+ * no PTHREAD_AFFINITY_NP and no HAVE_SEM_TIMEDWAIT when building with Emscripten (__EMSCRIPTEN__).
+ * Our changes are distributed under the GNU GPL version 2 or (at your option) any later version, like the rest of this project (COPYING). */
 #define MDFN_DISABLE_PICPIE_ERRWARN 1
 #define MDFN_SNES_FAUST_SUPAFAUST 1
 #define MDFN_SNES_FAUST_SPC700_IPL_HLE 1
