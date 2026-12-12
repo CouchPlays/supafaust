@@ -1,5 +1,7 @@
 /* Changed by Couch Plays (https://github.com/couchplays/supafaust, branch couchplays) on 2026-12-11:
  * the PPU renderer follows the supafaust_renderer option (no longer forced to the multithreaded one), and frames run with video off (RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE) skip drawing (espec.skip).
+ * Changed again on 2026-12-12: the multitap on SNES port 2 can be plugged in and out at any time through retro_set_controller_port_device
+ * (libretro port 1, RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0)), and is part of the save state (a mark in the state's last 8 bytes).
  * Our changes are distributed under the GNU GPL version 2 or (at your option) any later version, like the rest of this project (COPYING). */
 #include <mednafen/mednafen.h>
 #include <mednafen/string/string.h>
@@ -71,6 +73,51 @@ static int32 SoundBufMaxSize;
 static std::unique_ptr<int16[]> SoundBuf;
 
 static size_t SaveStateSize;
+
+// Couch Plays: the multitaps (SNES port 1, port 2). Port 2's is switched at run time (retro_set_controller_port_device) and
+// travels in the state: a state saved with it plugged in ends in CP_MTAP_MARK (the state's last 8 bytes are Mednafen's
+// unused slack, zero otherwise), and loading a state plugs it in or out first. A state without the mark is a state without
+// the multitap, byte for byte what the unchanged core saves.
+static bool cp_mtap[2];
+static const uint8 CP_MTAP_MARK[8] = { 'C', 'P', 'm', 't', 1, 0, 0, 0 };
+namespace MDFN_IEN_SNES_FAUST
+{
+ void INPUT_SetMultitap(const bool (&enabled)[2]);
+ void INPUT_UpdatePhysicalState(void);
+}
+
+// Plugging the tap in adds pads 3-5 (libretro ports 2-4; their bytes join the state's input block) and unplugging it
+// removes them, so a state without the tap is laid out exactly as before. The machine after a switch depends only on
+// the machine before it: every pad reads as released until the next frame's input, and what is now on port 2 is
+// latched and powered afresh (input.cpp INPUT_SetMultitap).
+static void cp_set_multitap2(bool on)
+{
+ if(!cgi || cp_mtap[0] || on == cp_mtap[1])
+  return;
+
+ cp_mtap[1] = on;
+ if(on)
+ {
+  MDFN_IEN_SNES_FAUST::INPUT_SetMultitap(cp_mtap);
+  for(size_t i = 2; i < 5; i++)
+   port_data[i] = MDFNI_SetInput(i, 1/*gamepad*/);
+  ports_active = 5;
+ }
+ else
+ {
+  for(size_t i = 2; i < 5; i++)
+  {
+   MDFNI_SetInput(i, 0/*none*/);
+   port_data[i] = nullptr;
+  }
+  ports_active = 2;
+  MDFN_IEN_SNES_FAUST::INPUT_SetMultitap(cp_mtap);
+ }
+
+ for(size_t i = 0; i < ports_active; i++)
+  MDFN_en16lsb<false>(port_data[i], 0);
+ MDFN_IEN_SNES_FAUST::INPUT_UpdatePhysicalState();
+}
 
 static std::vector<std::string> Cheats;
 static bool CheatsChanged;
@@ -336,7 +383,10 @@ MDFN_COLD RETRO_API void retro_get_system_av_info(retro_system_av_info* info)
 
 RETRO_API void retro_set_controller_port_device(unsigned port, unsigned device)
 {
-
+ // Couch Plays: libretro port 1 (SNES port 2) takes the multitap (RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0), the id
+ // snes9x uses) or, for any other device, a pad. Pads 2-5 are libretro ports 1-4 behind the tap.
+ if(port == 1)
+  cp_set_multitap2(device == RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0));
 }
 
 RETRO_API void retro_reset(void)
@@ -487,11 +537,21 @@ RETRO_API bool retro_serialize(void* data, size_t size)
 {
  ExtMemStream ssms(data, size);
  MDFNSS_SaveSM(&ssms, true);
+ if(cp_mtap[1])
+ {
+  if(size < sizeof(CP_MTAP_MARK) || ssms.tell() > size - sizeof(CP_MTAP_MARK))
+   return false;
+
+  memcpy((uint8*)data + size - sizeof(CP_MTAP_MARK), CP_MTAP_MARK, sizeof(CP_MTAP_MARK));
+ }
  return true;
 }
 
 RETRO_API bool retro_unserialize(const void* data, size_t size)
 {
+ if(size >= sizeof(CP_MTAP_MARK))
+  cp_set_multitap2(!memcmp((const uint8*)data + size - sizeof(CP_MTAP_MARK), CP_MTAP_MARK, sizeof(CP_MTAP_MARK)));
+
  ExtMemStream ssms(data, size);
  MDFNSS_LoadSM(&ssms, true);
  return true;
@@ -685,6 +745,8 @@ MDFN_COLD RETRO_API bool retro_load_game(const retro_game_info* game)
      MDFNI_SetSetting("snes_faust.input.sport1.multitap", tte.sport1);
      MDFNI_SetSetting("snes_faust.input.sport2.multitap", tte.sport2);
      ports_active = tte.ports_active;
+     cp_mtap[0] = tte.sport1[0] == '1';
+     cp_mtap[1] = tte.sport2[0] == '1';
      break;
     }
    }
