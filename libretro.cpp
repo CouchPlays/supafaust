@@ -1,5 +1,7 @@
 /* Changed by Couch Plays (https://github.com/couchplays/supafaust, branch couchplays) on 2026-12-11:
  * the PPU renderer follows the supafaust_renderer option (no longer forced to the multithreaded one), and frames run with video off (RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE) skip drawing (espec.skip).
+ * Changed again on 2026-12-12: the multitap on SNES port 2 can be plugged in and out at any time through retro_set_controller_port_device
+ * (libretro port 1, RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0)), and is part of the save state (a mark in the state's last 8 bytes).
  * Our changes are distributed under the GNU GPL version 2 or (at your option) any later version, like the rest of this project (COPYING). */
 #include <mednafen/mednafen.h>
 #include <mednafen/string/string.h>
@@ -72,271 +74,57 @@ static std::unique_ptr<int16[]> SoundBuf;
 
 static size_t SaveStateSize;
 
-static std::vector<std::string> Cheats;
-static bool CheatsChanged;
-
-static uint64 affinity_save;
-//
-//
-//
-static MDFN_COLD void Cleanup(void)
+// Couch Plays: the multitaps (SNES port 1, port 2). Port 2's is switched at run time (retro_set_controller_port_device) and
+// travels in the state: a state saved with it plugged in ends in CP_MTAP_MARK (the state's last 8 bytes are Mednafen's
+// unused slack, zero otherwise), and loading a state plugs it in or out first. A state without the mark is a state without
+// the multitap, byte for byte what the unchanged core saves.
+static bool cp_mtap[2];
+static const uint8 CP_MTAP_MARK[8] = { 'C', 'P', 'm', 't', 1, 0, 0, 0 };
+namespace MDFN_IEN_SNES_FAUST
 {
- if(cgi)
+ void INPUT_SetMultitap(const bool (&enabled)[2]);
+ void INPUT_UpdatePhysicalState(void);
+}
+
+// Plugging the tap in adds pads 3-5 (libretro ports 2-4; their bytes join the state's input block) and unplugging it
+// removes them, so a state without the tap is laid out exactly as before. The machine after a switch depends only on
+// the machine before it: every pad reads as released until the next frame's input, and what is now on port 2 is
+// latched and powered afresh (input.cpp INPUT_SetMultitap).
+static void cp_set_multitap2(bool on)
+{
+ if(!cgi || cp_mtap[0] || on == cp_mtap[1])
+  return;
+
+ cp_mtap[1] = on;
+ if(on)
  {
-  MDFNI_CloseGame();
-  cgi = nullptr;
+  MDFN_IEN_SNES_FAUST::INPUT_SetMultitap(cp_mtap);
+  for(size_t i = 2; i < 5; i++)
+   port_data[i] = MDFNI_SetInput(i, 1/*gamepad*/);
+  ports_active = 5;
  }
-
- lw.reset(nullptr);
- surf.reset(nullptr);
-
- for(size_t i = 0; i < 16; i++)
-  port_data[i] = nullptr;
-
- SoundBufMaxSize = 0;
- SoundBuf.reset(nullptr);
-
- if(affinity_save)
+ else
  {
-  MThreading::Thread_SetAffinity(nullptr, affinity_save);
-  //
-  affinity_save = 0;
- }
-}
-
-//
-//
-//
-
-static const struct retro_variable options[] =
-{
- { "supafaust_pixel_format", "Pixel format; rgb565|xrgb8888|0rgb1555" },
- { "supafaust_correct_aspect", "Correct pixel aspect ratio; enabled|disabled|force_ntsc|force_pal" },
- { "supafaust_h_filter", "Horizontal blend/double filter; phr256blend_auto512|phr256blend_512|512_blend|512|phr256blend" },
- { "supafaust_deinterlacer", "Deinterlacer; bob_offset|weave|blend" },
-
- { "supafaust_slstart", "First displayed scanline in NTSC mode; 0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16" },
- { "supafaust_slend", "Last displayed scanline in NTSC mode; 223|222|221|220|219|218|217|216|215|214|213|212|211|210|209|208|207" },
-
- { "supafaust_slstartp", "First displayed scanline in PAL mode; 0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23|24" },
- { "supafaust_slendp", "Last displayed scanline in PAL mode; 238|237|236|235|234|233|232|231|230|229|228|227|226|225|224|223|222|221|220|219|218|217|216|215|214" },
-
- { "supafaust_region", "Region/Type of SNES to emulate; auto|ntsc|pal|ntsc_lie_auto|pal_lie_auto|ntsc_lie_pal|pal_lie_ntsc" },
-
- { "supafaust_frame_begin_vblank", "Begin frame in SNES VBlank to lower latency; enabled|disabled" },
- { "supafaust_run_ahead", "Enable 1-frame run-ahead; disabled|video|video+audio" },
-
- { "supafaust_multitap", "Enable multitap; disabled|port1|port2|port1+port2" },
-
- { "supafaust_cx4_clock_rate", "CX4 clock rate %; 100|125|150|175|200|250|300|400|500" },
- { "supafaust_superfx_clock_rate", "SuperFX clock rate %; 100|125|150|175|200|250|300|400|500|95" },
- { "supafaust_superfx_icache", "Emulate SuperFX instruction cache; disabled|enabled" },
-
- { "supafaust_audio_rate", "Internal resampler(output rate); disabled|44100|48000|96000" },
-
- { "supafaust_thread_affinity_emu", "Emulation thread affinity mask; 0x2|0x0|0x1|0x3|0x4|0x5|0x6|0x7|0x8|0x9|0xa|0xb|0xc|0xd|0xe|0xf" }, // Affinity is set in retro_load_game() and restored in retro_unload_game().  Set to 0 to disable changing affinity.
- { "supafaust_thread_affinity_ppu", "PPU render thread affinity mask; 0x1|0x0|0x2|0x3|0x4|0x5|0x6|0x7|0x8|0x9|0xa|0xb|0xc|0xd|0xe|0xf" },
-
- { "supafaust_renderer", "PPU renderer; mt|st" },
-
- { NULL, NULL }
-};
-
-static std::map<std::string, std::string> options_defaults;
-
-MDFN_COLD RETRO_API void retro_set_environment(retro_environment_t v)
-{
- cb.environment = v;
- cb.environment(RETRO_ENVIRONMENT_SET_VARIABLES, (void*)options);
-}
-
-MDFN_COLD RETRO_API void retro_set_video_refresh(retro_video_refresh_t v)
-{
- cb.video_refresh = v;
-}
-
-MDFN_COLD RETRO_API void retro_set_audio_sample(retro_audio_sample_t v)
-{
- cb.audio_sample = v;
-}
-
-MDFN_COLD RETRO_API void retro_set_audio_sample_batch(retro_audio_sample_batch_t v)
-{
- cb.audio_sample_batch = v;
-}
-
-MDFN_COLD RETRO_API void retro_set_input_poll(retro_input_poll_t v)
-{
- cb.input_poll = v;
-}
-
-MDFN_COLD RETRO_API void retro_set_input_state(retro_input_state_t v)
-{
- cb.input_state = v;
-}
-
-static const char* get_option(const char* lr_name)
-{
- struct retro_variable rv;
-
- rv.key = lr_name;
- rv.value = NULL;
-
- cb.environment(RETRO_ENVIRONMENT_GET_VARIABLE, &rv);
- if(!rv.value)
- {
-  rv.value = options_defaults[lr_name].c_str();
-  fprintf(stderr, "RETRO_ENVIRONMENT_GET_VARIABLE for \"%s\" failed, using default of \"%s\".\n", lr_name, rv.value);
- }
-
- return rv.value;
-}
-
-static long long get_option_signed(const char* lr_name)
-{
- const char* v = get_option(lr_name);
- long long ret;
- char* eptr = NULL;
-
- if(!MDFN_strazicmp(v, "disabled"))
-  return 0;
- else if(!MDFN_strazicmp(v, "enabled"))
-  return 1;
-
- ret = strtoll(v, &eptr, 0);
-
- if(eptr == v || !eptr || *eptr != 0)
- {
-  fprintf(stderr, "Invalid integer for option \"%s\": %s", lr_name, v);
-  abort();
- }
-
- return ret;
-}
-
-static unsigned long long get_option_unsigned(const char* lr_name)
-{
- const char* v = get_option(lr_name);
- unsigned long long ret;
- char* eptr = NULL;
-
- if(!MDFN_strazicmp(v, "disabled"))
-  return 0;
- else if(!MDFN_strazicmp(v, "enabled"))
-  return 1;
-
- ret = strtoull(v, &eptr, 0);
-
- if(eptr == v || !eptr || *eptr != 0)
- {
-  fprintf(stderr, "Invalid integer for option \"%s\": %s", lr_name, v);
-  abort();
- }
-
- return ret;
-}
-
-static void pipe_option(const char* lr_name, const char* mdfn_name)
-{
- MDFNI_SetSetting(mdfn_name, get_option(lr_name));
-}
-
-static void pipe_option_bool(const char* lr_name, const char* mdfn_name)
-{
- int v = get_option_signed(lr_name);
-
- MDFNI_SetSetting(mdfn_name, v ? "1" : "0");
-}
-
-static void check_variables(bool loaded)
-{
-   pipe_option("supafaust_slstart", "snes_faust.slstart");
-   pipe_option("supafaust_slend", "snes_faust.slend");
-   pipe_option("supafaust_slstartp", "snes_faust.slstartp");
-   pipe_option("supafaust_slendp", "snes_faust.slendp");
-}
-
-MDFN_COLD RETRO_API void retro_init(void)
-{
- assert(!Initialized);
- //
- MDFNI_Initialize();
-
- //
- assert(cb.environment);
-
- {
-  //
-  retro_log_callback lcb;
-
-  memset(&lcb, 0, sizeof(lcb));
-  if(cb.environment(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &lcb))
+  for(size_t i = 2; i < 5; i++)
   {
-   cb.log = lcb.log;
+   MDFNI_SetInput(i, 0/*none*/);
+   port_data[i] = nullptr;
   }
+  ports_active = 2;
+  MDFN_IEN_SNES_FAUST::INPUT_SetMultitap(cp_mtap);
  }
- //
- if (cb.environment(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, NULL))
- {
-  libretro_supports_bitmasks = true;
- }
- //
- {
-  uint64 squirks = RETRO_SERIALIZATION_QUIRK_ENDIAN_DEPENDENT | RETRO_SERIALIZATION_QUIRK_PLATFORM_DEPENDENT;
 
-  cb.environment(RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS, &squirks);
- }
- //
- Initialized = 1;
-}
-
-MDFN_COLD RETRO_API void retro_deinit(void)
-{
- assert(Initialized == 1);
- //
- MDFNI_Kill();
- //
- libretro_supports_bitmasks = false;
- //
- Initialized = -1;
-}
-
-RETRO_API unsigned retro_api_version(void)
-{
- return RETRO_API_VERSION;
-}
-
-MDFN_COLD RETRO_API void retro_get_system_info(retro_system_info* info)
-{
- assert(info);
- //
- memset(info, 0, sizeof(*info));
- info->library_name = "Beetle Supafaust";
- info->library_version = MEDNAFEN_VERSION GIT_VERSION;
- info->valid_extensions = "smc|swc|sfc|fig";
- info->need_fullpath = false;
- info->block_extract = false;
-}
-
-MDFN_COLD RETRO_API void retro_get_system_av_info(retro_system_av_info* info)
-{
- assert(cgi);
- assert(info);
- //
- info->geometry.base_width = cgi->nominal_width;
- info->geometry.base_height = cgi->nominal_height;
- info->geometry.max_width = cgi->fb_width;
- info->geometry.max_height = cgi->fb_height;
-
- info->geometry.aspect_ratio = (float)cgi->nominal_width / cgi->nominal_height;
- //
- info->timing.fps = (double)cgi->fps / (65536 * 256);
- info->timing.sample_rate = SoundRate;
+ for(size_t i = 0; i < ports_active; i++)
+  MDFN_en16lsb<false>(port_data[i], 0);
+ MDFN_IEN_SNES_FAUST::INPUT_UpdatePhysicalState();
 }
 
 RETRO_API void retro_set_controller_port_device(unsigned port, unsigned device)
 {
-
+ // Couch Plays: libretro port 1 (SNES port 2) takes the multitap (RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0), the id
+ // snes9x uses) or, for any other device, a pad. Pads 2-5 are libretro ports 1-4 behind the tap.
+ if(port == 1)
+  cp_set_multitap2(device == RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_JOYPAD, 0));
 }
 
 RETRO_API void retro_reset(void)
@@ -487,11 +275,21 @@ RETRO_API bool retro_serialize(void* data, size_t size)
 {
  ExtMemStream ssms(data, size);
  MDFNSS_SaveSM(&ssms, true);
+ if(cp_mtap[1])
+ {
+  if(size < sizeof(CP_MTAP_MARK) || ssms.tell() > size - sizeof(CP_MTAP_MARK))
+   return false;
+
+  memcpy((uint8*)data + size - sizeof(CP_MTAP_MARK), CP_MTAP_MARK, sizeof(CP_MTAP_MARK));
+ }
  return true;
 }
 
 RETRO_API bool retro_unserialize(const void* data, size_t size)
 {
+ if(size >= sizeof(CP_MTAP_MARK))
+  cp_set_multitap2(!memcmp((const uint8*)data + size - sizeof(CP_MTAP_MARK), CP_MTAP_MARK, sizeof(CP_MTAP_MARK)));
+
  ExtMemStream ssms(data, size);
  MDFNSS_LoadSM(&ssms, true);
  return true;
@@ -685,6 +483,8 @@ MDFN_COLD RETRO_API bool retro_load_game(const retro_game_info* game)
      MDFNI_SetSetting("snes_faust.input.sport1.multitap", tte.sport1);
      MDFNI_SetSetting("snes_faust.input.sport2.multitap", tte.sport2);
      ports_active = tte.ports_active;
+     cp_mtap[0] = tte.sport1[0] == '1';
+     cp_mtap[1] = tte.sport2[0] == '1';
      break;
     }
    }

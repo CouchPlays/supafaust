@@ -1,3 +1,6 @@
+/* Changed by Couch Plays (https://github.com/couchplays/supafaust, branch couchplays) on 2026-12-12:
+ * INPUT_SetMultitap maps the devices first, then latches and powers what is now on a changed port (a multitap switched at run time).
+ * Our changes are distributed under the GNU GPL version 2 or (at your option) any later version, like the rest of this project (COPYING). */
 /******************************************************************************/
 /* Mednafen Fast SNES Emulation Module                                        */
 /******************************************************************************/
@@ -442,17 +445,27 @@ void INPUT_Init(void)
 
 void INPUT_SetMultitap(const bool (&enabled)[2])
 {
+ // Couch Plays: map first, then latch and power what is now on each changed port (the multitap with the pads behind
+ // it, or the pad that replaces it), so a switch at run time never depends on what those devices did while unplugged.
+ // At load time (every device still "none") this does what the unchanged code did.
+ bool changed[2];
+
  for(unsigned sport = 0; sport < 2; sport++)
  {
-  if(enabled[sport] != MTapEnabled[sport])
-  {
-   PossibleMTaps[sport].SetLatch(JoyLS);
-   PossibleMTaps[sport].Power();
-   MTapEnabled[sport] = enabled[sport];
-  }
+  changed[sport] = (enabled[sport] != MTapEnabled[sport]);
+  MTapEnabled[sport] = enabled[sport];
  }
 
  MapDevices();
+
+ for(unsigned sport = 0; sport < 2; sport++)
+ {
+  if(changed[sport])
+  {
+   Ports[sport]->SetLatch(JoyLS);
+   Ports[sport]->Power();
+  }
+ }
 }
 
 void INPUT_Kill(void)
